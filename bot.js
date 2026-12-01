@@ -221,6 +221,22 @@ async function handleUnapprovedGroup(sock, chatId, senderId) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ─── Command logging helpers (visible in Render logs) ─────────────────────────
+const groupNameCache = new Map();
+async function getGroupNameCached(sock, chatId) {
+  if (groupNameCache.has(chatId)) return groupNameCache.get(chatId);
+  try {
+    const meta = await sock.groupMetadata(chatId);
+    const name = meta?.subject || chatId;
+    groupNameCache.set(chatId, name);
+    return name;
+  } catch {
+    return chatId; // metadata failed — fall back to raw id (not cached, so it retries next time)
+  }
+}
+const shortId = (jid) => String(jid || "unknown").split("@")[0];
+const istNow = () => new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+
 // ─── Codeforces Rate Limiter + 429 Auto-Retry ────────────────────────────────
 let lastCFRequestAt = 0;
 const CF_MIN_GAP_MS = 350;
@@ -1948,16 +1964,28 @@ async function startBot() {
       // Owner DMs (fromMe in a private chat) must always be processed.
       const isFromMe = msg.key.fromMe;
       const isGroup = chatId.endsWith("@g.us");
-      if (isFromMe && isGroup) continue; // skip bot's own group replies
 
       const body = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").trim();
-      if (!body.startsWith("//")) continue;
+      if (!body.startsWith("//")) continue; // not a command — ignore silently (normal chat)
+
+      if (isFromMe && isGroup) {
+        // Skip bot's own group replies (and the linked account's own messages).
+        console.log(`🙈 [IGNORED] "${body.slice(0, 60)}" — sent from the bot's own account (fromMe) in a group | ${istNow()}`);
+        continue;
+      }
+
       const senderId = msg.key.participant || msg.key.remoteJid;
       const command = body.toLowerCase();
       const reply = (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
 
       // WhatsApp DMs are no longer used for access control at all — skip them.
-      if (!isGroup) continue;
+      if (!isGroup) {
+        console.log(`🙈 [IGNORED] "${body.slice(0, 60)}" — DM from ${shortId(senderId)} (bot only works in groups) | ${istNow()}`);
+        continue;
+      }
+
+      const groupLabel = await getGroupNameCached(sock, chatId);
+      console.log(`📥 [CMD] "${body.slice(0, 80)}" | group: ${groupLabel} (${shortId(chatId)}) | from: ${shortId(senderId)} | ${istNow()}`);
 
       // ── Group access gate ──────────────────────────────────────────────────
       // Unapproved groups get no replies at all — just a "pending" record
@@ -1966,12 +1994,16 @@ async function startBot() {
       // (allowedGroupsCache re-syncs from Mongo every 2 min — see setInterval
       // in startCronJobs). No `// allow` / `// block` commands work anymore.
       if (!isGroupAllowed(chatId)) {
+        console.log(`🚫 [BLOCKED] "${body.slice(0, 60)}" — group "${groupLabel}" (${chatId}) is not "allowed" in MongoDB groupaccesses. No reply sent.`);
         await handleUnapprovedGroup(sock, chatId, senderId);
         continue;
       }
 
       const groupData = await getGroupData(chatId);
       if (!groupData.members) groupData.members = {};
+
+      const cmdStartedAt = Date.now();
+      let cmdFailed = false;
 
       try {
 
@@ -2708,8 +2740,16 @@ ${"─".repeat(28)}
         }
 
       } catch (err) {
-        console.error("Command error:", err.message);
-        await reply("❌ Something went wrong. Try again.");
+        cmdFailed = true;
+        console.error(`❌ [ERROR] "${body.slice(0, 60)}" | group: ${groupLabel} | ${err.message}\n${err.stack}`);
+        try {
+          await reply("❌ Something went wrong. Try again.");
+        } catch (replyErr) {
+          console.error("❌ [ERROR] Failed to send error reply:", replyErr.message);
+        }
+      } finally {
+        // Runs even when a command used `continue` (usage errors, empty data, etc.)
+        console.log(`${cmdFailed ? "⚠️" : "✅"} [DONE] "${body.slice(0, 40)}" | group: ${groupLabel} | ${Date.now() - cmdStartedAt}ms${cmdFailed ? " | FAILED" : ""}`);
       }
     }
   });
