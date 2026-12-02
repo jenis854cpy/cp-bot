@@ -234,6 +234,26 @@ async function getGroupNameCached(sock, chatId) {
     return chatId; // metadata failed — fall back to raw id (not cached, so it retries next time)
   }
 }
+// Disappearing-message groups, view-once and document-caption messages arrive WRAPPED
+// (msg.message.ephemeralMessage.message...). Unwrap so commands there are not missed.
+function unwrapMessage(m) {
+  let cur = m;
+  for (let i = 0; i < 5 && cur; i++) {
+    const inner =
+      cur.ephemeralMessage?.message ||
+      cur.viewOnceMessage?.message ||
+      cur.viewOnceMessageV2?.message ||
+      cur.documentWithCaptionMessage?.message;
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur || {};
+}
+function extractText(m) {
+  const u = unwrapMessage(m);
+  return (u.conversation || u.extendedTextMessage?.text || "").trim();
+}
+let msgsSeen = 0; // messages received since last heartbeat (proves the socket is alive)
 const shortId = (jid) => String(jid || "unknown").split("@")[0];
 const istNow = () => new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
 
@@ -1895,6 +1915,10 @@ function startCronJobs() {
   if (cronJobsStarted) return; // guarantees these intervals are created exactly once for the process lifetime
   cronJobsStarted = true;
   console.log("✅ Cron jobs started (single instance — survives reconnects)");
+  setInterval(() => {
+    console.log(`💓 [HEARTBEAT] socket=${activeSock ? "open" : "NONE"} | messages received in last 5 min: ${msgsSeen} | ${istNow()}`);
+    msgsSeen = 0;
+  }, 5 * 60 * 1000);
   setInterval(loadAllowedGroups, 2 * 60 * 1000); // re-read GroupAccess statuses from MongoDB every 2 min
   setInterval(() => { if (activeSock) checkAndSendReminders(activeSock); }, 10 * 60 * 1000);
   setInterval(() => { if (activeSock) checkAndAnnounceWinner(activeSock); }, 5 * 60 * 1000);
@@ -1905,6 +1929,7 @@ function startCronJobs() {
 }
 
 async function startBot() {
+  console.log("🧾 Build: cmd-logging v2 (heartbeat + unwrap + connection logs)");
   const { state, saveCreds } = await useMongoAuthState();
   await loadAllowedGroups();
   const { version } = await fetchLatestBaileysVersion();
@@ -1920,6 +1945,8 @@ async function startBot() {
       console.log("📱 QR ready! Visit /qr on your Render URL.");
     }
     if (connection === "close") {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      console.log(`🔌 [CONNECTION CLOSED] status=${code ?? "unknown"} reason="${lastDisconnect?.error?.message || "n/a"}" | ${istNow()}`);
       if (activeSock === sock) activeSock = null; // this socket is dead, stop routing cron jobs to it
       const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
       if (shouldReconnect) setTimeout(startBot, 3000);
@@ -1951,9 +1978,26 @@ async function startBot() {
   });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify") {
+      // "append" batches = offline/history sync. Log only if a command is hiding in there.
+      for (const m of messages) {
+        const t = m.message ? extractText(m.message) : "";
+        if (t.startsWith("//")) console.log(`📭 [SKIPPED] "${t.slice(0, 60)}" arrived in a non-live batch (type="${type}") | ${istNow()}`);
+      }
+      return;
+    }
+    msgsSeen += messages.length;
     for (const msg of messages) {
-      if (!msg.message) continue;
+      if (!msg.message) {
+        // Group join/leave events carry a stub type and no content — normal, stay quiet.
+        // BUT undecryptable messages ALSO arrive as an empty message with stub type 2
+        // (CIPHERTEXT, a.k.a. "Waiting for this message"), so those must be logged.
+        const stub = msg.messageStubType;
+        if (!stub || stub === 2) {
+          console.log(`📭 [NO-CONTENT] ${stub === 2 ? "UNDECRYPTABLE (CIPHERTEXT) message" : "empty message"} in ${shortId(msg.key?.remoteJid)} from ${shortId(msg.key?.participant)} ${(msg.messageStubParameters || []).join(" ").slice(0, 120)} | ${istNow()}`);
+        }
+        continue;
+      }
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
 
@@ -1965,7 +2009,7 @@ async function startBot() {
       const isFromMe = msg.key.fromMe;
       const isGroup = chatId.endsWith("@g.us");
 
-      const body = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").trim();
+      const body = extractText(msg.message);
       if (!body.startsWith("//")) continue; // not a command — ignore silently (normal chat)
 
       if (isFromMe && isGroup) {
@@ -1984,7 +2028,10 @@ async function startBot() {
         continue;
       }
 
-      const groupLabel = await getGroupNameCached(sock, chatId);
+      // Never block a command on a WhatsApp metadata lookup: use the cached name if we have it,
+      // and warm the cache in the background for next time.
+      const groupLabel = groupNameCache.get(chatId) || shortId(chatId);
+      getGroupNameCached(sock, chatId).catch(() => {});
       console.log(`📥 [CMD] "${body.slice(0, 80)}" | group: ${groupLabel} (${shortId(chatId)}) | from: ${shortId(senderId)} | ${istNow()}`);
 
       // ── Group access gate ──────────────────────────────────────────────────
