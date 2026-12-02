@@ -195,8 +195,15 @@ function isGroupAllowed(chatId) {
 async function handleUnapprovedGroup(sock, chatId, senderId) {
   try {
     const existing = await GroupAccess.findOne({ chatId }).lean();
-    if (existing?.status === "blocked") return;       // explicitly blocked — stay silent
-    if (existing?.status === "pending") return;        // already pending — don't spam-write on every message
+    // FIX: if you just flipped this group to "allowed" in MongoDB but the 2-minute cache refresh
+    // hasn't run yet, a command used to land here and OVERWRITE "allowed" back to "pending".
+    // Now we trust MongoDB: update the cache immediately and let the command through.
+    if (existing?.status === "allowed") {
+      allowedGroupsCache.add(chatId);
+      return "allowed";
+    }
+    if (existing?.status === "blocked") return "blocked";   // explicitly blocked — stay silent
+    if (existing?.status === "pending") return "pending";   // already pending — don't spam-write on every message
 
     let groupName = "Unknown Group";
     try {
@@ -214,8 +221,10 @@ async function handleUnapprovedGroup(sock, chatId, senderId) {
       { upsert: true }
     );
     console.log(`📩 New pending group access request: "${groupName}" (${chatId}). Set status in MongoDB "groupaccesses" collection.`);
+    return "pending";
   } catch (e) {
     console.error("handleUnapprovedGroup error:", e.message);
+    return "error";
   }
 }
 
@@ -253,6 +262,12 @@ function extractText(m) {
   const u = unwrapMessage(m);
   return (u.conversation || u.extendedTextMessage?.text || "").trim();
 }
+const handledMsgIds = new Set(); // message ids already processed — prevents double replies
+const CATCHUP_MAX_AGE_SEC = 5 * 60; // answer commands that were queued while the bot was offline, if <= 5 min old
+const msgTimestampSec = (m) => {
+  const t = m?.messageTimestamp;
+  return t && typeof t === "object" && t.toNumber ? t.toNumber() : Number(t);
+};
 let msgsSeen = 0; // messages received since last heartbeat (proves the socket is alive)
 const shortId = (jid) => String(jid || "unknown").split("@")[0];
 const istNow = () => new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
@@ -1929,7 +1944,7 @@ function startCronJobs() {
 }
 
 async function startBot() {
-  console.log("🧾 Build: cmd-logging v2 (heartbeat + unwrap + connection logs)");
+  console.log("🧾 Build: cmd-logging v4 (catch-up + access-fix)");
   const { state, saveCreds } = await useMongoAuthState();
   await loadAllowedGroups();
   const { version } = await fetchLatestBaileysVersion();
@@ -1978,13 +1993,25 @@ async function startBot() {
   });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") {
-      // "append" batches = offline/history sync. Log only if a command is hiding in there.
+    if (type !== "notify" && type !== "append") return;
+    if (type === "append") {
+      // "append" = messages WhatsApp held while the bot was offline/reconnecting.
+      // Answer recent commands from it; ignore old ones (don't reply to stale chat history).
+      const nowSec = Math.floor(Date.now() / 1000);
+      const keep = [];
       for (const m of messages) {
         const t = m.message ? extractText(m.message) : "";
-        if (t.startsWith("//")) console.log(`📭 [SKIPPED] "${t.slice(0, 60)}" arrived in a non-live batch (type="${type}") | ${istNow()}`);
+        if (!t.startsWith("//")) continue;
+        const age = nowSec - msgTimestampSec(m);
+        if (Number.isFinite(age) && age <= CATCHUP_MAX_AGE_SEC) {
+          console.log(`📬 [CATCH-UP] "${t.slice(0, 60)}" was queued while offline (${age}s old) — processing | ${istNow()}`);
+          keep.push(m);
+        } else {
+          console.log(`📭 [SKIPPED] "${t.slice(0, 60)}" arrived in an offline batch but is too old (${Number.isFinite(age) ? age + "s" : "unknown age"}) | ${istNow()}`);
+        }
       }
-      return;
+      messages = keep;
+      if (!messages.length) return;
     }
     msgsSeen += messages.length;
     for (const msg of messages) {
@@ -2011,6 +2038,13 @@ async function startBot() {
 
       const body = extractText(msg.message);
       if (!body.startsWith("//")) continue; // not a command — ignore silently (normal chat)
+
+      const mid = msg.key.id;
+      if (mid) {
+        if (handledMsgIds.has(mid)) continue; // already handled (e.g. re-delivered after reconnect)
+        handledMsgIds.add(mid);
+        if (handledMsgIds.size > 2000) handledMsgIds.clear();
+      }
 
       if (isFromMe && isGroup) {
         // Skip bot's own group replies (and the linked account's own messages).
@@ -2041,9 +2075,12 @@ async function startBot() {
       // (allowedGroupsCache re-syncs from Mongo every 2 min — see setInterval
       // in startCronJobs). No `// allow` / `// block` commands work anymore.
       if (!isGroupAllowed(chatId)) {
-        console.log(`🚫 [BLOCKED] "${body.slice(0, 60)}" — group "${groupLabel}" (${chatId}) is not "allowed" in MongoDB groupaccesses. No reply sent.`);
-        await handleUnapprovedGroup(sock, chatId, senderId);
-        continue;
+        const accessNow = await handleUnapprovedGroup(sock, chatId, senderId);
+        if (accessNow !== "allowed") {
+          console.log(`🚫 [BLOCKED] "${body.slice(0, 60)}" — group "${groupLabel}" (${chatId}) status in MongoDB is "${accessNow}", not "allowed". No reply sent.`);
+          continue;
+        }
+        console.log(`🔓 [ACCESS] group "${groupLabel}" is "allowed" in MongoDB — cache updated instantly, processing command.`);
       }
 
       const groupData = await getGroupData(chatId);
@@ -2784,6 +2821,13 @@ ${"─".repeat(28)}
             `✦  *Code hard. Rank higher.* 🚀\n` +
             `▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰`
           );
+        }
+
+        // ── anything else starting with "//" ─────────────────────────────
+        // No reply (so pasted code comments never spam the group) — just a log line
+        // so typos like "// upcomig" or "//delta7" are visible in Render.
+        else {
+          console.log(`❓ [UNKNOWN] "${body.slice(0, 60)}" — not a recognised command (typo? commands need "// " with a space). No reply sent.`);
         }
 
       } catch (err) {
