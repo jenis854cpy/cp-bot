@@ -92,6 +92,10 @@ const SolveHistory = mongoose.model("SolveHistory",
     currentStreak: { type: Number, default: null }, // streak as of the last sync — always read via effectiveCurrentStreak()
     lastAcDay: { type: String, default: null },   // most recent IST day (YYYY-MM-DD) with an accepted solve
     infoSyncedAt: { type: Date, default: null },  // when the profile fields above were last refreshed
+    // ── Incremental-sync bookkeeping ──
+    solvedKeys: { type: [String], default: [] },  // every problem ever solved ("contestId-index") — used to ignore repeats
+    lastSubId: { type: Number, default: null },   // checkpoint: highest finished submission id already applied (null = needs a full sync)
+    lastFullSyncAt: { type: Date, default: null },// last time the whole 10k-submission history was re-downloaded
   }));
 
 // ─── MongoDB Auth State ────────────────────────────────────────────────────────
@@ -624,7 +628,7 @@ async function getUserInfoSmart(handle) {
   try {
     doc = await SolveHistory.findOne({
       handle: new RegExp(`^${escapeRegExp(handle)}$`, "i"),
-    }).lean();
+    }, { solvedKeys: 0 }).lean();
   } catch (e) {
     console.error("getUserInfoSmart DB read failed:", e.message);
   }
@@ -1616,7 +1620,7 @@ async function checkRatingChangesAndAnnounce(sock) {
         { handle: u.handle },
         { $setOnInsert: { handle: u.handle, solves: [], totalSolved: 0 } },
         { upsert: true, new: true }
-      );
+      ).select("-solvedKeys");
 
       const oldRating = doc.rating; // null → we've never recorded this handle's rating before (0 = known to be unrated)
       // Unrated handles are stored as 0 (not null). That way null still means
@@ -1631,7 +1635,11 @@ async function checkRatingChangesAndAnnounce(sock) {
       if (doc.maxRating !== (u.maxRating ?? 0)) setFields.maxRating = u.maxRating ?? 0;
       if (doc.maxRank !== u.maxRank) setFields.maxRank = u.maxRank;
       if (Object.keys(setFields).length) {
-        await SolveHistory.updateOne({ handle: u.handle }, { $set: setFields });
+        const update = { $set: setFields };
+        // A rating change means a rated contest happened → keep the stored contest count current
+        // without the per-handle user.rating call (the daily full sync corrects any drift).
+        if (newRating !== oldRating && oldRating != null && doc.contests != null) update.$inc = { contests: 1 };
+        await SolveHistory.updateOne({ handle: u.handle }, update);
       }
 
       if (oldRating === undefined || oldRating === null) continue; // first sighting — just establishes baseline, no announcement
@@ -1746,19 +1754,224 @@ function getISTMonthKey(unixSeconds) {
 const MONTH_NAMES = ["January","February","March","April","May","June","July",
   "August","September","October","November","December"];
 
-// ─── Background Solve-History Sync ─────────────────────────────────────────────
-// Keeps SolveHistory (one doc per handle) up to date so `// delta7` can read
-// straight from MongoDB with zero CF API calls in the command path.
+// ─── Background Solve-History Sync (INCREMENTAL) ───────────────────────────────
+// Keeps SolveHistory (one doc per handle) up to date so `// delta7`, `// totals`
+// and `// info` read straight from MongoDB with zero CF calls in the command path.
 //
-// Always walks handles in batches of 2 with a 1.5s gap between batches —
-// same pacing as the old live getDelta7 — whether this is the full periodic
-// sweep, the one-off startup sweep, or a single-handle sync triggered by
-// `// add`. Nothing here is incremental: every call re-fetches each handle's
-// latest 100 submissions from CF and re-derives the 7-day window from their
-// real `creationTimeSeconds`, so it's never "only what happened since the
-// bot started watching" — it's always their true last 7 days.
+//  • FULL sync  – downloads up to 10,000 submissions and rebuilds everything for
+//                 a handle. Runs for: brand-new handles, handles not yet migrated
+//                 to incremental mode, a handle with a very busy gap, and once
+//                 every ~24h per handle (staggered, max 20 per sweep) to correct drift.
+//  • INCREMENTAL – every 12-min sweep fetches only the newest ~30 submissions per
+//                 handle and applies just the ones newer than the stored checkpoint
+//                 (lastSubId). One small CF call per handle instead of three big ones.
+//
+// "Solved" means the FIRST accepted submission of a problem. Re-submitting an
+// already-solved problem never adds points or counts again.
+const SEVEN_DAYS_SEC = 7 * 24 * 60 * 60;
+const FULL_RESYNC_EVERY_MS = 24 * 60 * 60 * 1000; // each handle gets a full re-download about once a day
+const MAX_STALE_FULL_PER_SWEEP = 20;              // …but spread out: at most this many per sweep
+const INCR_FETCH_COUNT = 30;                      // newest submissions fetched per handle per sweep
+const INCR_FETCH_COUNT_BIG = 100;                 // second try if all 30 were new
+const SYNC_PAIR_PAUSE_MS = 1000;                  // pause between pairs of handles
+
+const fmtMs = (ms) => {
+  const s = Math.round(ms / 1000);
+  return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+};
+
+// CF marks a submission with no verdict (or "TESTING") while it is still being judged.
+const isPendingSub = (s) => !s.verdict || s.verdict === "TESTING";
+
+// New checkpoint = highest FINAL submission id, but never past a submission that is
+// still being judged (so it gets re-read next sweep once it has a verdict).
+function checkpointFrom(subs, fallback) {
+  let maxFinal = 0, minPending = Infinity;
+  for (const s of subs) {
+    if (isPendingSub(s)) { if (s.id < minPending) minPending = s.id; }
+    else if (s.id > maxFinal) maxFinal = s.id;
+  }
+  const cp = Number.isFinite(minPending) ? Math.min(maxFinal, minPending - 1) : maxFinal;
+  return Math.max(fallback, cp);
+}
+
+async function fetchUserStatus(handle, count) {
+  const res = await axios.get(
+    `https://codeforces.com/api/user.status?handle=${encodeURIComponent(handle)}&from=1&count=${count}`,
+    { timeout: count > 1000 ? 30000 : 15000 }
+  );
+  return res.data.result || [];
+}
+
+// FULL: rebuild every stored number for this handle from its whole submission history.
+async function fullSyncHandle(handle) {
+  const enc = encodeURIComponent(handle);
+  // Submissions are required; profile + contest count are best-effort so a
+  // failure there never blocks the solve-history sync.
+  const [subs, userRes, ratingRes] = await Promise.all([
+    fetchUserStatus(handle, 10000),
+    axios.get(`https://codeforces.com/api/user.info?handles=${enc}`, { timeout: 10000 }).catch(() => null),
+    axios.get(`https://codeforces.com/api/user.rating?handle=${enc}`, { timeout: 10000 }).catch(() => null),
+  ]);
+
+  let doc = await SolveHistory.findOne({ handle });
+  if (!doc) doc = new SolveHistory({ handle, solves: [], totalSolved: 0 });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const curMonthKey = getISTMonthKey(nowSec);
+  const allUniqueKeys = new Set();
+  const sevenDaySolves = [];
+  let monthSolved = 0, monthPoints = 0, unratedSolved = 0;
+  const ratingCounts = {};
+
+  // OLDEST → NEWEST, so each problem's recorded time is its genuine FIRST accepted solve.
+  const ordered = subs.slice().sort((a, b) => a.id - b.id);
+  for (const s of ordered) {
+    if (s.verdict !== "OK" || !s.problem) continue;
+    const key = `${s.problem.contestId}-${s.problem.index}`;
+    if (allUniqueKeys.has(key)) continue;
+    allUniqueKeys.add(key);
+    const rating = s.problem.rating || 0;
+    const points = calculatePointsForRating(rating);
+    if (rating) ratingCounts[rating] = (ratingCounts[rating] || 0) + 1;
+    else unratedSolved++;
+    if (getISTMonthKey(s.creationTimeSeconds) === curMonthKey) { monthSolved++; monthPoints += points; }
+    if (nowSec - s.creationTimeSeconds <= SEVEN_DAYS_SEC) {
+      sevenDaySolves.push({ key, rating, points, solvedAt: s.creationTimeSeconds });
+    }
+  }
+
+  doc.solvedKeys = Array.from(allUniqueKeys);
+  doc.totalSolved = allUniqueKeys.size;
+  doc.solves = sevenDaySolves;
+  doc.monthKey = curMonthKey;
+  doc.monthSolved = monthSolved;
+  doc.monthPoints = monthPoints;
+  doc.ratingCounts = ratingCounts;
+  doc.markModified("ratingCounts");
+  doc.unratedSolved = unratedSolved;
+  const streakStats = computeStreakFromSubs(subs);
+  doc.maxStreak = streakStats.max;
+  doc.currentStreak = streakStats.current;
+  doc.lastAcDay = streakStats.lastAcDay;
+  doc.lastSubId = checkpointFrom(subs, 0);
+
+  const cfUser = userRes?.data?.result?.[0];
+  if (cfUser) {
+    doc.rank = cfUser.rank ?? "newbie";
+    doc.maxRating = cfUser.maxRating ?? 0;
+    doc.maxRank = cfUser.maxRank ?? "newbie";
+    // Establish the rating baseline only if never set (the rating sweep owns
+    // all later changes, so announcements are never swallowed here).
+    if (doc.rating == null) doc.rating = cfUser.rating ?? 0;
+  }
+  if (ratingRes?.data?.status === "OK") doc.contests = ratingRes.data.result?.length ?? 0;
+
+  const now = new Date();
+  doc.infoSyncedAt = now;
+  doc.lastSynced = now;
+  doc.lastFullSyncAt = now;
+  await doc.save();
+}
+
+// INCREMENTAL: apply only submissions newer than the stored checkpoint.
+// Returns "ok", or "needs_full" if too much happened since the last sweep to trust a small fetch.
+async function incrementalSyncHandle(doc) {
+  const handle = doc.handle;
+  const since = doc.lastSubId;
+
+  let count = INCR_FETCH_COUNT;
+  let subs = await fetchUserStatus(handle, count);
+  let fresh = subs.filter((s) => s.id > since);
+  if (subs.length === count && fresh.length === subs.length) {
+    // every submission we got is new → there may be more behind them
+    count = INCR_FETCH_COUNT_BIG;
+    subs = await fetchUserStatus(handle, count);
+    fresh = subs.filter((s) => s.id > since);
+    if (subs.length === count && fresh.length === subs.length) return "needs_full";
+  }
+  fresh.sort((a, b) => a.id - b.id); // oldest → newest
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const curMonthKey = getISTMonthKey(nowSec);
+
+  // Month rolled over since the last sync → start this month's counters from zero.
+  if (doc.monthKey !== curMonthKey) { doc.monthKey = curMonthKey; doc.monthSolved = 0; doc.monthPoints = 0; }
+
+  // Drop solves that aged out of the rolling 7-day window.
+  doc.solves = (doc.solves || [])
+    .filter((s) => nowSec - s.solvedAt <= SEVEN_DAYS_SEC)
+    .map((s) => ({ key: s.key, rating: s.rating, points: s.points, solvedAt: s.solvedAt }));
+
+  const keySet = new Set(doc.solvedKeys || []);
+  const ratingCounts = doc.ratingCounts || {};
+  const newKeys = [];
+  const acDays = new Set();
+
+  for (const s of fresh) {
+    if (s.verdict !== "OK" || !s.problem) continue; // pending / wrong answers are skipped
+    acDays.add(toISTDateStr(s.creationTimeSeconds)); // streak counts ANY accepted day
+    const key = `${s.problem.contestId}-${s.problem.index}`;
+    if (keySet.has(key)) continue;                   // already solved before → no new points
+    keySet.add(key);
+    newKeys.push(key);
+    const rating = s.problem.rating || 0;
+    const points = calculatePointsForRating(rating);
+    if (rating) ratingCounts[rating] = (ratingCounts[rating] || 0) + 1;
+    else doc.unratedSolved = (doc.unratedSolved || 0) + 1;
+    if (getISTMonthKey(s.creationTimeSeconds) === curMonthKey) {
+      doc.monthSolved = (doc.monthSolved || 0) + 1;
+      doc.monthPoints = (doc.monthPoints || 0) + points;
+    }
+    if (nowSec - s.creationTimeSeconds <= SEVEN_DAYS_SEC) {
+      doc.solves.push({ key, rating, points, solvedAt: s.creationTimeSeconds });
+    }
+  }
+
+  if (newKeys.length) {
+    if (!doc.solvedKeys) doc.solvedKeys = [];
+    for (const k of newKeys) doc.solvedKeys.push(k);
+  }
+  doc.totalSolved = (doc.solvedKeys || []).length;
+  doc.ratingCounts = ratingCounts;
+  doc.markModified("ratingCounts");
+
+  // Streak: walk the newly accepted IST days oldest → newest.
+  let cur = doc.currentStreak ?? 0;
+  let max = doc.maxStreak ?? 0;
+  let last = doc.lastAcDay || null;
+  for (const d of [...acDays].sort()) {
+    if (last == null) cur = 1;
+    else if (d <= last) continue; // same day (or older) — nothing to add
+    else {
+      const diff = Math.round((new Date(d + "T00:00:00Z") - new Date(last + "T00:00:00Z")) / 86400000);
+      cur = diff === 1 ? cur + 1 : 1;
+    }
+    last = d;
+    if (cur > max) max = cur;
+  }
+  doc.currentStreak = cur;
+  doc.maxStreak = max;
+  doc.lastAcDay = last;
+
+  doc.lastSubId = checkpointFrom(fresh, since);
+  const now = new Date();
+  doc.infoSyncedAt = now;
+  doc.lastSynced = now;
+  await doc.save();
+  return "ok";
+}
+
+async function syncOneHandle(handle) {
+  const doc = await SolveHistory.findOne({ handle });
+  if (!doc || doc.lastSubId == null) { await fullSyncHandle(handle); return "full"; }
+  const r = await incrementalSyncHandle(doc);
+  if (r === "needs_full") { await fullSyncHandle(handle); return "full"; }
+  return "incr";
+}
+
 async function syncSolveHistory(specificHandles) {
-  const SEVEN_DAYS_SEC = 7 * 24 * 60 * 60;
+  const t0 = Date.now();
 
   let handles;
   if (specificHandles && specificHandles.length) {
@@ -1771,108 +1984,68 @@ async function syncSolveHistory(specificHandles) {
         for (const h of list)
           if (!handles.includes(h)) handles.push(h);
   }
-
   if (!handles.length) return;
-  console.log(`🔄 syncSolveHistory: syncing ${handles.length} handle(s)...`);
 
+  // Decide which handles need a full download this time.
+  const metaDocs = await SolveHistory.find(
+    { handle: { $in: handles } },
+    { handle: 1, lastSubId: 1, lastFullSyncAt: 1 }
+  ).lean();
+  const meta = new Map(metaDocs.map((d) => [d.handle, d]));
+  const forceFull = new Set();
+  const stale = [];
+  const nowMs = Date.now();
+  for (const h of handles) {
+    const m = meta.get(h);
+    if (!m || m.lastSubId == null) { forceFull.add(h); continue; } // new / not migrated yet
+    const lastFullMs = m.lastFullSyncAt ? new Date(m.lastFullSyncAt).getTime() : 0;
+    if (!specificHandles && nowMs - lastFullMs > FULL_RESYNC_EVERY_MS) stale.push({ handle: h, lastFullMs });
+  }
+  stale.sort((a, b) => a.lastFullMs - b.lastFullMs); // most overdue first
+  for (const m of stale.slice(0, MAX_STALE_FULL_PER_SWEEP)) forceFull.add(m.handle);
+
+  console.log(`🔄 syncSolveHistory: ${handles.length} handle(s) — ${forceFull.size} full download(s), ${handles.length - forceFull.size} incremental`);
+
+  let nFull = 0, nIncr = 0, nFail = 0;
   for (let i = 0; i < handles.length; i += 2) {
     const batch = handles.slice(i, i + 2);
     await Promise.all(batch.map(async (handle) => {
       try {
-        const enc = encodeURIComponent(handle);
-        // Submissions are required; profile + contest count are best-effort so a
-        // failure there never blocks the solve-history sync.
-        const [res, userRes, ratingRes] = await Promise.all([
-          axios.get(
-            `https://codeforces.com/api/user.status?handle=${enc}&from=1&count=10000`,
-            { timeout: 30000 }
-          ),
-          axios.get(`https://codeforces.com/api/user.info?handles=${enc}`, { timeout: 10000 }).catch(() => null),
-          axios.get(`https://codeforces.com/api/user.rating?handle=${enc}`, { timeout: 10000 }).catch(() => null),
-        ]);
-        const subs = res.data.result || [];
-
-        let doc = await SolveHistory.findOne({ handle });
-        if (!doc) doc = new SolveHistory({ handle, solves: [], totalSolved: 0 });
-
-        // ── FIX: compute totalSolved from the FULL submission list each sync ──
-        // The old approach incremented doc.totalSolved only for keys absent from
-        // doc.solves[]. But doc.solves[] is pruned to 7 days, so any solve that
-        // aged out of the window would be "missing" from existingKeys on the next
-        // sync and counted again — causing runaway inflation (tourist: 13k+).
-        //
-        // Correct approach: build a deduplicated set of ALL unique AC keys from
-        // the full user.status response (count=10000) on every sync. This is the
-        // true lifetime unique-problem count and never double-counts.
-        const allUniqueKeys = new Set();
-        const sevenDaySolves = [];
-        const nowSec = Math.floor(Date.now() / 1000);
-        const curMonthKey = getISTMonthKey(nowSec);
-        let monthSolved = 0;
-        let monthPoints = 0;
-        const ratingCounts = {};   // exact problem rating -> unique solved count
-        let unratedSolved = 0;
-
-        for (const s of subs) {
-          if (s.verdict !== "OK" || !s.problem) continue;
-          const key = `${s.problem.contestId}-${s.problem.index}`;
-          if (allUniqueKeys.has(key)) continue; // dedupe: only first AC per problem
-          allUniqueKeys.add(key);
-          const rating = s.problem.rating || 0;
-          if (rating) ratingCounts[rating] = (ratingCounts[rating] || 0) + 1;
-          else unratedSolved++;
-          // Monthly stats (IST calendar month) for the delta7 highlights
-          if (getISTMonthKey(s.creationTimeSeconds) === curMonthKey) {
-            monthSolved++;
-            monthPoints += calculatePointsForRating(rating);
-          }
-          // Only keep in the rolling 7-day array if solved recently
-          if (nowSec - s.creationTimeSeconds <= SEVEN_DAYS_SEC) {
-            sevenDaySolves.push({
-              key,
-              rating,
-              points: calculatePointsForRating(rating),
-              solvedAt: s.creationTimeSeconds,
-            });
-          }
-        }
-
-        doc.totalSolved = allUniqueKeys.size; // always accurate — no incremental drift
-        doc.solves = sevenDaySolves;           // only last-7-days solves for delta7
-        doc.monthKey = curMonthKey;
-        doc.monthSolved = monthSolved;
-        doc.monthPoints = monthPoints;
-
-        // ── Profile data for `// info` ──
-        doc.ratingCounts = ratingCounts;
-        doc.markModified("ratingCounts");
-        doc.unratedSolved = unratedSolved;
-        const streakStats = computeStreakFromSubs(subs);
-        doc.maxStreak = streakStats.max;
-        doc.currentStreak = streakStats.current;
-        doc.lastAcDay = streakStats.lastAcDay;
-        const cfUser = userRes?.data?.result?.[0];
-        if (cfUser) {
-          doc.rank = cfUser.rank ?? "newbie";
-          doc.maxRating = cfUser.maxRating ?? 0;
-          doc.maxRank = cfUser.maxRank ?? "newbie";
-          // Establish the rating baseline only if never set (the rating sweep owns
-          // all later changes, so announcements are never swallowed here).
-          if (doc.rating == null) doc.rating = cfUser.rating ?? 0;
-        }
-        if (ratingRes?.data?.status === "OK") doc.contests = ratingRes.data.result?.length ?? 0;
-        doc.infoSyncedAt = new Date();
-
-        doc.lastSynced = new Date();
-        await doc.save();
+        let mode;
+        if (forceFull.has(handle)) { await fullSyncHandle(handle); mode = "full"; }
+        else mode = await syncOneHandle(handle);
+        if (mode === "full") nFull++; else nIncr++;
       } catch (e) {
+        nFail++;
         console.error(`⚠️ syncSolveHistory failed for ${handle}:`, e.message);
       }
     }));
-    if (i + 2 < handles.length) await sleep(1500);
+    if (i + 2 < handles.length) await sleep(SYNC_PAIR_PAUSE_MS);
   }
 
-  console.log(`✅ syncSolveHistory: done (${handles.length} handle(s))`);
+  console.log(`✅ syncSolveHistory: done — ${nIncr} incremental, ${nFull} full, ${nFail} failed, took ${fmtMs(Date.now() - t0)}`);
+}
+
+// One background tick = solve-history sync, THEN the rating check (never both at once —
+// running them together doubled the load on Codeforces and caused the 429 storm).
+// A tick is skipped if the previous one is still running.
+let sweepRunning = false;
+async function runBackgroundSweep() {
+  if (sweepRunning) {
+    console.log("⏭️ [SWEEP] previous sweep still running — skipping this tick");
+    return;
+  }
+  sweepRunning = true;
+  const t0 = Date.now();
+  try {
+    await syncSolveHistory();
+    if (activeSock) await checkRatingChangesAndAnnounce(activeSock);
+  } catch (e) {
+    console.error("❌ [SWEEP] error:", e.message);
+  } finally {
+    sweepRunning = false;
+    console.log(`🏁 [SWEEP] finished in ${fmtMs(Date.now() - t0)}`);
+  }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1937,14 +2110,11 @@ function startCronJobs() {
   setInterval(loadAllowedGroups, 2 * 60 * 1000); // re-read GroupAccess statuses from MongoDB every 2 min
   setInterval(() => { if (activeSock) checkAndSendReminders(activeSock); }, 10 * 60 * 1000);
   setInterval(() => { if (activeSock) checkAndAnnounceWinner(activeSock); }, 5 * 60 * 1000);
-  setInterval(() => {
-    syncSolveHistory(); // full sweep, batch-of-2 pacing, no sock needed
-    if (activeSock) checkRatingChangesAndAnnounce(activeSock); // rating diff + promotion announce
-  }, 12 * 60 * 1000);
+  setInterval(() => { runBackgroundSweep(); }, 12 * 60 * 1000); // sync, then rating check; skipped if still running
 }
 
 async function startBot() {
-  console.log("🧾 Build: cmd-logging v4 (catch-up + access-fix)");
+  console.log("🧾 Build: cmd-logging v5 (incremental sync)");
   const { state, saveCreds } = await useMongoAuthState();
   await loadAllowedGroups();
   const { version } = await fetchLatestBaileysVersion();
@@ -1975,11 +2145,8 @@ async function startBot() {
       console.log("🚀 Running immediate reminder check...");
       checkAndSendReminders(sock);
 
-      console.log("🚀 Running immediate solve-history sync (batch-of-2 pacing)...");
-      syncSolveHistory();
-
-      console.log("🚀 Running immediate rating-baseline check...");
-      checkRatingChangesAndAnnounce(sock);
+      console.log("🚀 Running immediate solve-history sync + rating check (one after the other)...");
+      runBackgroundSweep();
 
       setTimeout(() => {
         if (activeSock !== sock) return; // a newer connection has since taken over
@@ -2593,7 +2760,7 @@ async function startBot() {
 
           // Zero axios calls, zero sleep() here — all CF fetching happens in
           // the background sync. This is a single in-memory MongoDB read.
-          const docs = await SolveHistory.find({ handle: { $in: handles } }).lean();
+          const docs = await SolveHistory.find({ handle: { $in: handles } }, { solvedKeys: 0 }).lean();
           const docByHandle = new Map(docs.map((d) => [d.handle, d]));
 
           const nowSec = Math.floor(Date.now() / 1000);
@@ -2654,7 +2821,7 @@ async function startBot() {
           if (!handles.length) { await reply("📭 No members registered.\nUse `// add your_cf_id` to join."); continue; }
 
           // Pure MongoDB read — zero CF API calls.
-          const docs = await SolveHistory.find({ handle: { $in: handles } }).lean();
+          const docs = await SolveHistory.find({ handle: { $in: handles } }, { solvedKeys: 0 }).lean();
           const docByHandle = new Map(docs.map((d) => [d.handle, d]));
 
           const unsynced = [];
