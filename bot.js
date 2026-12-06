@@ -1850,9 +1850,9 @@ function rankEmoji(rank) {
   if (r.includes("international") && r.includes("master"))      return "👑";
   if (r.includes("candidate"))                                   return "🦄";
   if (r.includes("master"))                                      return "👑";
-  if (r.includes("expert"))                                      return "🧢";
+  if (r.includes("expert"))                                      return "💙";
   if (r.includes("specialist"))                                  return "💧";
-  if (r.includes("pupil"))                                       return "❇️";
+  if (r.includes("pupil"))                                       return "🟩";
   return "⚫";
 }
 
