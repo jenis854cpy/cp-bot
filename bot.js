@@ -1841,9 +1841,15 @@ async function syncSolveHistory(specificHandles) {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-function rankEmoji(rank) {
+// Pass the rating as the 2nd argument when you have it. CF reports unrated
+// users as "newbie", so rank alone can't tell "unrated" from "rated < 1200".
+//   unrated (no rating)      → 🎀
+//   rated but below 1200     → ♠️
+function rankEmoji(rank, rating) {
+  if (rating === null || rating === 0) return "🎀";          // explicitly unrated
   if (!rank) return "🎀";
   const r = rank.toLowerCase();
+  if (r === "unrated") return "🎀";
   if (r.includes("legendary"))                                   return "👑";
   if (r.includes("international") && r.includes("grandmaster")) return "👑";
   if (r.includes("grandmaster"))                                 return "👑";
@@ -2023,7 +2029,7 @@ async function startBot() {
               results.push(`ℹ️ *${userInfo.handle}* — already added`); continue;
             }
             groupData.members[senderId].push(userInfo.handle);
-            results.push(`✅ ${rankEmoji(userInfo.rank)} *${userInfo.handle}* — ${userInfo.rating ?? "Unrated"} (${userInfo.rank})`);
+            results.push(`✅ ${rankEmoji(userInfo.rank, userInfo.rating)} *${userInfo.handle}* — ${userInfo.rating ?? "Unrated"} (${userInfo.rank})`);
             newlyAdded.push(userInfo.handle);
             added++;
           }
@@ -2048,7 +2054,7 @@ async function startBot() {
           let text = `🏆 *CF Leaderboard*\n${"─".repeat(28)}\n`;
           users.forEach((u, i) => {
             const medal = i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `  ${i + 1}.`;
-            text += `${medal} ${rankEmoji(u.rank)} *${u.handle}* — ${u.rating ?? "Unrated"}\n`;
+            text += `${medal} ${rankEmoji(u.rank, u.rating)} *${u.handle}* — ${u.rating ?? "Unrated"}\n`;
           });
           text += `${"─".repeat(28)}\n👥 Total: ${users.length} members`;
           await reply(text);
@@ -2062,7 +2068,7 @@ async function startBot() {
           if (!users.length) { await reply("❌ Failed to fetch. Try again."); continue; }
           let text = `👤 *Your CF Profiles:*\n\n`;
           for (const u of users)
-            text += `${rankEmoji(u.rank)} *${u.handle}*\n   📊 Rating: *${u.rating ?? "Unrated"}*\n   🏅 Rank: ${u.rank}\n   🚀 Max: ${u.maxRating ?? "N/A"} (${u.maxRank})\n\n`;
+            text += `${rankEmoji(u.rank, u.rating)} *${u.handle}*\n   📊 Rating: *${u.rating ?? "Unrated"}*\n   🏅 Rank: ${u.rank}\n   🚀 Max: ${u.maxRating ?? "N/A"} (${u.maxRank})\n\n`;
           await reply(text.trim());
         }
 
@@ -2428,7 +2434,7 @@ async function startBot() {
 
           const rankName = info.rating ? titleCase(info.rank) : "Unrated";
           let text = `👤 *${info.handle}*\n${"─".repeat(28)}\n\n`;
-          text += `${rankEmoji(rankName)} Rank: *${rankName}*\n`;
+          text += `${rankEmoji(rankName, info.rating)} Rank: *${rankName}*\n`;
           text += `📊 Rating: *${info.rating ?? "Unrated"}*\n`;
           text += `🚀 Max Rating: *${info.maxRating ?? "N/A"}*${info.maxRating ? ` (${titleCase(info.maxRank)})` : ""}\n`;
           text += `🏁 Contests: *${info.contests ?? "N/A"}*\n`;
@@ -2484,8 +2490,8 @@ async function startBot() {
           const rank2 = info2.rating ? titleCase(info2.rank) : "Unrated";
           let text = `⚔️ *${info1.handle}* vs *${info2.handle}*\n${"─".repeat(28)}\n\n`;
           text += `📊 *Rating*\n`;
-          text += `  ${rankEmoji(rank1)} ${info1.handle}: *${info1.rating ?? "Unrated"}* (${rank1})\n`;
-          text += `  ${rankEmoji(rank2)} ${info2.handle}: *${info2.rating ?? "Unrated"}* (${rank2})\n`;
+          text += `  ${rankEmoji(rank1, info1.rating)} ${info1.handle}: *${info1.rating ?? "Unrated"}* (${rank1})\n`;
+          text += `  ${rankEmoji(rank2, info2.rating)} ${info2.handle}: *${info2.rating ?? "Unrated"}* (${rank2})\n`;
           text += `  ${r1 === r2 ? "🤝 Tie" : r1 > r2 ? `🏆 ${info1.handle}` : `🏆 ${info2.handle}`}\n\n`;
           text += `✅ *Total Solved*\n`;
           text += `  ${info1.handle}: *${s1}*\n`;
