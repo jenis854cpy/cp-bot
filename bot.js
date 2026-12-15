@@ -2611,58 +2611,98 @@ async function startBot() {
           const RESOURCES_QA = [
             {
               q: "How do I start Competitive Programming (CP)?",
-              a: "Start with C++ (fast I/O, STL). Learn basic syntax, arrays, loops, functions. Then solve easy Codeforces problems (Div. 4 / Div. 3, rating 800–1200). Consistency beats everything — solve at least 1 problem daily. Don't skip problems; read editorials after a genuine attempt."
+              a: "Start with C++ (fast I/O + STL). Learn loops, arrays, functions, then solve easy problems daily.\n\n🔗 *Roadmap & practice:*\n• CP-31 Sheet (beginner → expert, by rating): https://www.tle-eliminators.com/cp-sheet\n• Codeforces EDU (free guided courses): https://codeforces.com/edu/courses\n• Start with Div. 4 / Div. 3 contests: https://codeforces.com/contests\n\nRule: try a problem for 30–40 min, then read the editorial, then re-solve it yourself. Aim for 1 problem a day."
             },
             {
               q: "How do I start Data Structures and Algorithms (DSA)?",
-              a: "Begin with arrays, strings, recursion, then move to linked lists, stacks, queues, trees, graphs, and dynamic programming. Follow a structured course or playlist (see Q3). Practice each topic on LeetCode or GFG immediately after learning."
+              a: "Order: arrays → strings → recursion → linked list → stack/queue → trees → graphs → DP.\n\n🔗 *Start here:*\n• Striver's A2Z DSA Course: https://takeuforward.org/strivers-a2z-dsa-course/strivers-a2z-dsa-course-sheet-2\n• NeetCode Roadmap (topic-wise order): https://neetcode.io/roadmap\n• Practice on LeetCode: https://leetcode.com/problemset/\n\nLearn one topic, then solve 5–10 problems on it right away."
             },
             {
               q: "Which is the best playlist for DSA?",
-              a: "🎬 Top picks:\n• *Striver's A2Z DSA* (YouTube) — most complete, structured\n• *Abdul Bari* — best for algorithm concepts and intuition\n• *Aditya Verma* — best for DP and recursion\n• *Luv's CP Sheet* — for competitive programming specifically"
+              a: "🎬 *Top picks:*\n• Striver's A2Z DSA (most complete, in order): https://www.youtube.com/@takeUforward\n• Apna College (beginner-friendly, Hindi): https://www.youtube.com/@ApnaCollegeOfficial\n• Love Babbar (DSA series, Hindi): https://www.youtube.com/@LoveBabbar\n• NeetCode (LeetCode problem explanations): https://www.youtube.com/@NeetCode\n• Abdul Bari (algorithm intuition): https://www.youtube.com/@abdul_bari\n• Errichto (CP-level thinking): https://www.youtube.com/@Errichto"
             },
             {
               q: "Which is the best book for CP?",
-              a: "📚 Top picks:\n• *Competitive Programmer's Handbook* by Antti Laaksonen — free PDF, covers most CP topics\n• *CP3 (Competitive Programming 3)* by Steven Halim — great for ICPC level\n• *Introduction to Algorithms (CLRS)* — if you want deep theoretical understanding"
+              a: "📚 *Top picks:*\n• Competitive Programmer's Handbook (free PDF): https://cses.fi/book/book.pdf\n• Guide to Competitive Programming by Antti Laaksonen (expanded version of the above)\n• CP-Algorithms (free online reference): https://cp-algorithms.com\n• CLRS, only if you want deep theory"
             },
             {
               q: "Where should I solve practice questions?",
-              a: "🖥 Best platforms:\n• *Codeforces* — best for CP, rated contests, huge problem archive\n• *LeetCode* — best for DSA & interviews\n• *AtCoder* — excellent problem quality, great for beginners to advanced\n• *CSES Problem Set* — must-do structured CP problem set\n• *GeeksforGeeks* — good for DSA theory + practice"
+              a: "🖥 *Best platforms:*\n• Codeforces (rated contests): https://codeforces.com\n• CSES Problem Set (must-do, topic-wise): https://cses.fi/problemset/\n• AtCoder (high-quality problems): https://atcoder.jp\n• LeetCode (DSA & interviews): https://leetcode.com\n• CodeChef (Starters, beginner-friendly): https://www.codechef.com"
             },
             {
               q: "Which topics do I need to know for campus placements?",
-              a: "📋 Must-know for placements:\n• Arrays, Strings, Hashing\n• Linked Lists, Stacks, Queues\n• Trees (BST, traversals)\n• Graphs (BFS, DFS, shortest path)\n• Dynamic Programming (basic to medium)\n• Sorting & Searching\n• Recursion & Backtracking\n• OOPs concepts (for CS roles)"
+              a: "📋 *Must-know:*\n• Arrays, Strings, Hashing\n• Linked List, Stack, Queue\n• Trees (BST, traversals)\n• Graphs (BFS, DFS, shortest path)\n• Basic to medium DP\n• Sorting, Binary Search, Recursion, Backtracking\n• OOPs, DBMS, OS, CN basics\n\n🔗 Practice list: https://leetcode.com/studyplan/top-interview-150/"
             },
             {
               q: "Which topics are generally asked in technical interviews?",
-              a: "💼 Most frequent interview topics:\n• Arrays / Two Pointers / Sliding Window\n• Binary Search\n• Trees & Graphs (BFS/DFS)\n• Dynamic Programming\n• Recursion & Backtracking\n• Hashmaps & Sets\n• System Design (for SDE-2+ roles)\nFocus on LeetCode Medium problems — that's the sweet spot."
+              a: "💼 *Most frequent:*\n• Arrays / Two Pointers / Sliding Window\n• Binary Search\n• Trees & Graphs (BFS/DFS)\n• Dynamic Programming\n• Recursion & Backtracking\n• Hashmaps & Sets\n• System Design (for experienced roles)\n\n🔗 Top Interview 150: https://leetcode.com/studyplan/top-interview-150/\n🔗 System Design primer: https://github.com/donnemartin/system-design-primer\n\nFocus on LeetCode Medium problems."
             },
             {
               q: "Which is the best DSA question sheet?",
-              a: "📝 Top sheets:\n• *Striver's SDE Sheet* — 191 must-do problems, most popular for placements\n• *Blind 75* — 75 curated LeetCode problems, great for FAANG prep\n• *NeetCode 150* — improved version of Blind 75 with video solutions\n• *Love Babbar's 450 DSA Sheet* — comprehensive, good for beginners"
+              a: "📝 *Top sheets:*\n• Striver's A2Z Sheet (beginner → advanced): https://takeuforward.org/strivers-a2z-dsa-course/strivers-a2z-dsa-course-sheet-2\n• NeetCode 150 (video solutions, updated Blind 75): https://neetcode.io/practice\n• LeetCode Top Interview 150: https://leetcode.com/studyplan/top-interview-150/"
             },
             {
               q: "Which is the best DSA book?",
-              a: "📖 Top DSA books:\n• *Data Structures & Algorithms in Python/Java* by Goodrich — academic and thorough\n• *Cracking the Coding Interview* by Gayle McDowell — best for interview prep\n• *CLRS (Introduction to Algorithms)* — gold standard, theory-heavy\n• *The Algorithm Design Manual* by Skiena — great intuition-building"
+              a: "📖 *Top picks:*\n• Cracking the Coding Interview (interview prep): https://www.crackingthecodinginterview.com\n• Grokking Algorithms (best for absolute beginners): https://www.manning.com/books/grokking-algorithms\n• The Algorithm Design Manual by Skiena (intuition): https://www.algorist.com\n• CLRS, Introduction to Algorithms (reference, theory-heavy): https://mitpress.mit.edu/9780262046305/introduction-to-algorithms/\n\n🔗 Free alternative: https://cp-algorithms.com"
             },
             {
               q: "Which is the best AI tool for learning new topics and debugging code?",
-              a: "🤖 Top AI tools:\n• *Claude (Anthropic)* — best for deep explanations, debugging, and understanding concepts\n• *ChatGPT* — good all-rounder for coding help\n• *GitHub Copilot* — best for in-editor code suggestions\n• *Phind* — search engine built for developers\nFor CP specifically, use AI to understand editorial logic, not to get direct answers."
+              a: "🤖 *Top picks:*\n• Claude: deep explanations and debugging\n• ChatGPT: good all-rounder\n• Gemini: good for quick explanations and examples\n• GitHub Copilot: in-editor code help\n\n⚠️ For CP: use AI to understand editorials and find bugs in your code, not to get the solution. Otherwise you won't improve."
             },
             {
               q: "Where can I learn advanced and hard topics?",
-              a: "🚀 For advanced CP topics:\n• *CP-Algorithms (cp-algorithms.com)* — best reference for advanced algorithms\n• *Codeforces Blogs* — community tutorials on niche topics\n• *USACO Guide* — structured roadmap from beginner to Platinum\n• *AtCoder Educational DP Contest* — 26 DP problems covering all DP types\n• *Errichto & tourist* on YouTube — high-level CP thinking"
+              a: "🚀 *Advanced topics:*\n• CP-Algorithms: https://cp-algorithms.com\n• USACO Guide (Bronze → Platinum): https://usaco.guide\n• AtCoder Educational DP Contest: https://atcoder.jp/contests/dp\n• Codeforces Catalog (blogs by topic): https://codeforces.com/catalog\n• Errichto's YouTube: https://www.youtube.com/@Errichto"
             },
             {
               q: "How do I master DSA?",
-              a: "🏆 The honest path to mastery:\n1. Learn a topic → immediately solve 5–10 problems on it\n2. Upsolve every contest problem you couldn't solve\n3. Read editorials to learn *how* to think, not just the solution\n4. Track your progress — revisit weak topics monthly\n5. Stay consistent — 6 months of daily practice beats 2 months of cramming\nThere's no shortcut. Volume + reflection = mastery."
+              a: "🏆 *The honest path:*\n1. Learn a topic, then solve 5–10 problems on it\n2. Upsolve every contest problem you couldn't solve\n3. Read editorials to learn how to think, not just the answer\n4. Revisit weak topics every month\n5. Stay consistent. 6 months of daily practice beats 2 months of cramming\n\n🔗 Track and compete: https://codeforces.com/contests"
+            },
+            {
+              q: "How do I increase my Codeforces rating?",
+              a: "📈 *What works:*\n1. Give every rated contest, even if you solve only 1–2 problems\n2. Upsolve all problems you couldn't solve after the contest\n3. Practice problems 200–300 rating above your current rating\n4. Fix weak topics using the tag filter on the problemset\n5. Review your wrong submissions to find careless mistakes\n\n🔗 Upcoming contests: https://codeforces.com/contests\n🔗 Problemset (filter by rating and tag): https://codeforces.com/problemset\n🔗 Compare ratings across platforms: https://clist.by"
+            },
+            {
+              q: "Where should I learn Dynamic Programming?",
+              a: "🧩 *DP learning path:*\n• Striver's DP Series (YouTube): https://www.youtube.com/@takeUforward\n• AtCoder Educational DP Contest (26 classic problems): https://atcoder.jp/contests/dp\n• CSES DP section: https://cses.fi/problemset/\n• CP-Algorithms DP section: https://cp-algorithms.com\n\nTip: first learn to write the recursive solution, then memoize, then convert to tabulation."
+            },
+            {
+              q: "Where can I learn OS, DBMS, and CN for interviews?",
+              a: "🖥 *Core CS subjects:*\n• Gate Smashers (OS, DBMS, CN, in Hindi/English): https://www.youtube.com/@GateSmashers\n• GeeksforGeeks (quick revision notes): https://www.geeksforgeeks.org\n• ByteByteGo (system design basics): https://bytebytego.com\n\nPrepare these 4 for interviews: OS, DBMS, CN, OOPs."
+            },
+            {
+              q: "How does the ICPC contest work (stages)?",
+              a: "🏆 *ICPC path for Indian teams:*\n1️⃣ *Online preliminary round*: a common online contest (about 3 hours) shared by all India regional sites\n2️⃣ *Onsite regional*: at Amritapuri, Kanpur, Chennai, or Mathura. Teams of 3 share 1 computer and solve problems in 5 hours.\n3️⃣ *Asia West Continent Championship*: top teams from all regional sites in the Asia West region (India, Bangladesh, Pakistan, Iran)\n4️⃣ *ICPC World Finals*\n\n📊 *Ranking:* more problems solved wins; ties are broken by total time penalty.\n\nType `// resources 17` to see who gets selected for regionals, and `// resources 18` for Asia West.\n\n🔗 Official ICPC: https://icpc.global"
+            },
+            {
+              q: "Who gets selected for ICPC India regionals (at what rank)?",
+              a: "🎟 *Selection for the onsite regional:*\nYour rank in the common online prelim decides everything. There's no fixed rank cutoff. It depends on how many onsite slots your site has (2026 numbers, approximate):\n• Amritapuri: ~350–380 teams (Kollam, Bengaluru, Coimbatore, Mysuru)\n• Kanpur: ~240 teams (Kanpur, Gandhinagar, Pune)\n• Chennai: 120 teams\n• Mathura: 100 teams\n\nSo you need to land roughly in the top few hundred teams in the prelim, and the higher you rank the safer you are.\n\n📌 *Other things to know:*\n• Sites usually pick a mix of top-ranked teams overall plus the best teams from each college (Chennai labels these \"Overall Topper\" and \"Institutional Topper\")\n• Each site reserves a few slots for all-female teams\n• You can register for at most 2 regional sites, paying separately for each\n• Selected teams must complete onsite registration before the deadline, or the slot goes to the next team\n\n🔗 Amritapuri: https://amritaicpc.in\n🔗 Kanpur: https://kanpur.indiaicpc.in\n🔗 Mathura: https://mathuraicpc.in"
+            },
+            {
+              q: "Who qualifies for Asia West and the World Finals?",
+              a: "🌏 *Asia West Continent Championship (AWC):*\n• Takes the top few teams from every regional site (India, Bangladesh, Pakistan, Iran)\n• Each site must send at least 5 teams, and the exact number depends on how many teams took part in that site's online and onsite rounds\n• The site's regional contest director picks them using the site's regional ranklist\n• The AWC is usually held in March (2026: at Mathura, Dhaka, Topi, and Tehran)\n\n🥇 *World Finals:*\n• The winning team (champion) of each regional site gets a World Finals slot, but must still play the AWC\n• The remaining World Finals spots for Asia West go to the best AWC teams. ICPC HQ decides the total number each year.\n\nSo realistically: top ~5 at your regional gets you to the AWC, and winning your regional or finishing near the top at the AWC gets you to the World Finals.\n\n🔗 https://icpcasiawest.vercel.app"
+            },
+            {
+              q: "How do I prepare for ICPC?",
+              a: "🎯 *ICPC preparation plan:*\n1. Reach a solid base first (Codeforces ~1600+ for most team members)\n2. Do virtual team contests weekly on one computer\n3. Practise ICPC-style problem sets (Gym and previous regionals)\n4. Learn fast input/output, graph algorithms, DP, number theory, and geometry basics\n5. Build a team reference notebook with templates and formulas\n6. Practise reading all problems early and splitting them among teammates\n\n🔗 Past ICPC-style contests: https://codeforces.com/gyms\n🔗 Kattis problem archive: https://open.kattis.com\n🔗 Algorithm reference: https://cp-algorithms.com"
+            },
+            {
+              q: "How do IICPC contests work (Codefest / Quantfest)?",
+              a: "🏁 *Typical structure:*\n1. *Prelims*: individual, offline, screen-proctored contest (no external IDEs)\n2. *Regionals*: in-person contest at IIT campuses; recent editions had 2 CP rounds + 1 CS fundamentals paper\n3. *Finals*: top ~75 Indian students (plus a few international finalists), hosted at an IIT\n\nThe format and cutoffs change each year, so check the event page before you register.\n\n🔗 https://codefest.iicpc.com\n🔗 https://quantfest.iicpc.com"
+            },
+            {
+              q: "How is IICPC different from ICPC?",
+              a: "🔍 *Quick comparison:*\n• *ICPC*: team of 3, official worldwide contest, ends at World Finals\n• *IICPC*: individual participation, India-based events organised by student communities, with an annual finals\n\nYou can do both. IICPC is good practice for individual speed, and ICPC for teamwork."
+            },
+            {
+              q: "How do I prepare for IICPC prelims and regionals?",
+              a: "📚 *Prep plan:*\n• Be comfortable solving Codeforces Div. 2 A–D within 2 hours\n• Practise on CSES and AtCoder Beginner/Regular contests\n• Get used to a basic editor with no auto-complete (prelims are screen-proctored)\n• Revise CS fundamentals (OS, DBMS, CN, OOPs) for the written paper at regionals\n• Watch IICPC's free lectures on their YouTube channel\n\n🔗 CSES: https://cses.fi/problemset/\n🔗 AtCoder: https://atcoder.jp"
             }
           ];
 
           const arg = body.slice(13).trim();
 
           if (!arg) {
-            // Show list of all 12 questions
+            // Show list of all questions
             let text = `📚 *CP & DSA Resources*
 ${"─".repeat(28)}
 
