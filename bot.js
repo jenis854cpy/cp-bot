@@ -1032,12 +1032,16 @@ function computeRatingDeltas(parts) {
 }
 
 // allRows: [{ handle, rank }] for every official contestant (rank already tie-averaged).
-// Returns Map(lowercase handle -> { delta, oldRating, newRating }) for tracked handles only,
-// or null if the rating list isn't available (caller then just shows the rank).
-async function predictLiveRatings(allRows, trackedHandles) {
-  if (!allRows || allRows.length < MIN_PREDICT_PARTICIPANTS) return null;
+// Returns { map, reason }:
+//   map    = Map(lowercase handle -> { delta, oldRating, newRating }) for tracked handles
+//   reason = short text explaining why no prediction could be made (map is null then)
+async function predictRatings(allRows, trackedHandles) {
+  if (!allRows) return { map: null, reason: 'full standings not available right now' };
+  if (allRows.length < MIN_PREDICT_PARTICIPANTS) {
+    return { map: null, reason: `only ${allRows.length} participants (need ${MIN_PREDICT_PARTICIPANTS}+)` };
+  }
   const ratedMap = await getRatedListMap();
-  if (!ratedMap) return null;
+  if (!ratedMap) return { map: null, reason: "couldn't load Codeforces' rating list" };
 
   const parts = allRows.map((r) => {
     const known = ratedMap.has(r.handle.toLowerCase());
@@ -1052,7 +1056,120 @@ async function predictLiveRatings(allRows, trackedHandles) {
     if (!tracked.has(key) || !p.known) return; // unrated newcomers: no Δ shown
     out.set(key, { delta: deltas[i], oldRating: p.rating, newRating: p.rating + deltas[i] });
   });
+  if (!out.size) return { map: null, reason: 'tracked members not found in the rating list (unrated?)' };
+  return { map: out, reason: null };
+}
+
+// ─── REAL RATING CHANGES (finished contests) ─────────────────────────────────
+const ratingChangesCache = new Map(); // contestId -> { ready, map, at }
+const RC_READY_TTL = 60 * 60 * 1000;  // published changes are final
+const RC_WAIT_TTL = 2 * 60 * 1000;    // not published yet: re-check every 2 min
+
+async function fetchRatingChanges(contestId) {
+  const key = String(contestId);
+  const now = Date.now();
+  const c = ratingChangesCache.get(key);
+  if (c && now - c.at < (c.ready ? RC_READY_TTL : RC_WAIT_TTL)) return c;
+
+  const out = { ready: false, map: new Map(), at: now };
+  try {
+    const res = await axios.get(
+      `https://codeforces.com/api/contest.ratingChanges?contestId=${contestId}`,
+      { timeout: 15000 }
+    );
+    const changes = (res.data?.status === 'OK' && Array.isArray(res.data.result)) ? res.data.result : [];
+    if (changes.length) {
+      out.ready = true;
+      for (const e of changes) out.map.set(e.handle.toLowerCase(), e);
+    }
+  } catch (e) {
+    // CF answers with an error for contests whose ratings aren't processed (or never will be)
+    console.log(`Rating changes not available yet for contest ${contestId}: ${e.message}`);
+  }
+  ratingChangesCache.set(key, out);
+  if (ratingChangesCache.size > 10) ratingChangesCache.delete(ratingChangesCache.keys().next().value);
   return out;
+}
+
+// Last prediction/estimate we showed per contest — compared with the real
+// numbers the first time those arrive (accuracy log, console only).
+const predictionStore = new Map(); // contestId -> Map(handle -> predicted delta)
+
+function logPredictionAccuracy(contestId, realMap) {
+  const key = String(contestId);
+  const pred = predictionStore.get(key);
+  if (!pred) return;
+  predictionStore.delete(key);
+  let n = 0, absSum = 0, worst = 0;
+  const lines = [];
+  for (const [h, pd] of pred) {
+    const e = realMap.get(h);
+    if (!e || e.oldRating === 0) continue;
+    const real = e.newRating - e.oldRating;
+    const err = Math.abs(pd - real);
+    n++; absSum += err; worst = Math.max(worst, err);
+    lines.push(`${h}: predicted ${pd >= 0 ? '+' : ''}${pd}, real ${real >= 0 ? '+' : ''}${real}`);
+  }
+  if (n) console.log(`📊 Prediction accuracy, contest ${contestId}: avg error ${(absSum / n).toFixed(1)}, worst ${worst} (n=${n})\n   ${lines.join('\n   ')}`);
+}
+
+const signed = (d) => `${d >= 0 ? '+' : ''}${d}`;
+
+// Adds a `ratingTag` ({+47} / {~+47} / {→ 1450}) to each tracked entry, plus
+// results.ratingKind ('predicted' | 'real' | 'estimate' | null) and
+// results.ratingNote (a short reason when nothing could be shown).
+async function attachRatingInfo(result, contestId, handles) {
+  const results = result.results;
+  results.ratingKind = null;
+  results.ratingNote = null;
+  results.forEach((r) => { r.ratingTag = null; });
+  try {
+    const phase = result.phase;
+    if (!['CODING', 'PENDING_SYSTEM_TEST', 'SYSTEM_TEST', 'FINISHED'].includes(phase)) return;
+    const isLive = phase === 'CODING';
+    const anyRanked = results.some((r) => r.rank != null && r.rank > 0 && r.solved > 0);
+
+    if (!isLive) {
+      const rc = await fetchRatingChanges(contestId);
+      if (rc.ready) {
+        for (const r of results) {
+          const e = rc.map.get(r.handle.toLowerCase());
+          if (!e) continue;
+          r.ratingTag = e.oldRating === 0 ? `{→ ${e.newRating}}` : `{${signed(e.newRating - e.oldRating)}}`;
+        }
+        results.ratingKind = 'real';
+        logPredictionAccuracy(contestId, rc.map);
+        return;
+      }
+      // Not published. A contest that ended long ago and still has no changes is probably unrated.
+      const c = result.contest;
+      const endSec = (c?.startTimeSeconds || 0) + (c?.durationSeconds || 0);
+      if (endSec && Date.now() / 1000 - endSec > 48 * 3600) {
+        if (anyRanked) results.ratingNote = 'No rating changes published (contest may be unrated)';
+        return;
+      }
+    }
+
+    // Live prediction, or an estimate while official ratings are still pending
+    const { map, reason } = await predictRatings(result.allRows, handles);
+    if (!map) {
+      console.log(`ℹ️ Rating prediction skipped for contest ${contestId}: ${reason}`);
+      if (anyRanked) results.ratingNote = `Rating prediction unavailable: ${reason}`;
+      return;
+    }
+    const stored = new Map();
+    for (const r of results) {
+      const p = map.get(r.handle.toLowerCase());
+      if (!p) continue;
+      r.ratingTag = isLive ? `{${signed(p.delta)}}` : `{~${signed(p.delta)}}`;
+      stored.set(r.handle.toLowerCase(), p.delta);
+    }
+    predictionStore.set(String(contestId), stored);
+    if (predictionStore.size > 10) predictionStore.delete(predictionStore.keys().next().value);
+    results.ratingKind = isLive ? 'predicted' : 'estimate';
+  } catch (e) {
+    console.warn(`⚠️ attachRatingInfo failed: ${e.message}`);
+  }
 }
 
 // ─── HYBRID STANDINGS SYSTEM ──────────────────────────────────────────────────
@@ -1211,7 +1328,7 @@ async function tier1DirectAPI(contestId, handles) {
     // Live contests only: keep every official contestant (tie-averaged rank)
     // so the rating predictor can see the whole field.
     let allRows = null;
-    if (phase === 'CODING') {
+    if (phase !== 'BEFORE') {
       const official = rows.filter(r => r.party?.participantType === 'CONTESTANT' && (r.rank ?? 0) > 0 && r.party.members?.[0]?.handle);
       allRows = [];
       for (let i = 0; i < official.length; ) {
@@ -1355,20 +1472,6 @@ async function getContestStandings(contestId, handles) {
 
   if (result.success) {
     console.log('✅ Tier 1 succeeded');
-    if (result.phase === 'CODING' && result.allRows) {
-      try {
-        const pred = await predictLiveRatings(result.allRows, validHandles);
-        if (pred) {
-          result.results.forEach(r => {
-            const p = pred.get(r.handle.toLowerCase());
-            if (p) { r.predDelta = p.delta; r.predNew = p.newRating; }
-          });
-        }
-      } catch (e) {
-        console.warn(`⚠️ Rating prediction failed: ${e.message}`);
-      }
-    }
-    delete result.allRows; // don't keep the full field in the cache
     result.results.sort(compareContestEntries);
     setCache(cacheKey, result, result.phase);
     return result;
@@ -1463,17 +1566,24 @@ function formatContestStandings(results, totalProblems, isLive, contestInfo) {
       if (isLive) {
         rankSuffix = '';
         if (r.rank != null && r.rank > 0) rankSuffix += ` [${r.rank}]`;
-        if (r.predDelta != null) rankSuffix += ` {${r.predDelta >= 0 ? '+' : ''}${r.predDelta}}`;
       } else {
         rankSuffix = ` | Rank ${r.rank != null ? `#${r.rank}` : 'N/A'}`;
       }
+      if (r.ratingTag) rankSuffix += ` ${r.ratingTag}`;
       const qLabel = isLive ? '' : ' Q';
       text += `${medal} ${ordinal(i + 1)} *${r.handle}* (${r.solved}/${totalProblems}${qLabel})${rankSuffix}\n`;
     });
     text += '\n';
-    if (isLive && active.some(r => r.predDelta != null)) {
+    if (results.ratingKind === 'predicted') {
       text += `_[ ] = rank  ·  { } = predicted rating change (rough estimate)_\n`;
+    } else if (results.ratingKind === 'estimate') {
+      text += `_{~ } = estimated rating change — official ratings aren't published yet_\n`;
+    } else if (results.ratingKind === 'real') {
+      text += `_{ } = official rating change_\n`;
+    } else if (isLive) {
+      text += `_[ ] = rank_\n`;
     }
+    if (results.ratingNote) text += `_ℹ️ ${results.ratingNote}_\n`;
   }
 
   return text.trim();
@@ -1657,41 +1767,27 @@ function clusterContestsForAnnouncement(finished) {
 //   { ready: true,  promoted: [...] }   if CF has published rating changes
 //   { ready: false, promoted: [] }      if CF hasn't processed ratings yet
 async function getContestPromotions(contestId, handles) {
-  try {
-    const res = await axios.get(
-      `https://codeforces.com/api/contest.ratingChanges?contestId=${contestId}`,
-      { timeout: 15000 }
-    );
-    const changes = (res.data?.status === "OK" && res.data.result) ? res.data.result : [];
-    if (!changes.length) return { ready: false, promoted: [] };
+  const rc = await fetchRatingChanges(contestId);
+  if (!rc.ready) return { ready: false, promoted: [] };
 
-    const changeMap = {};
-    for (const entry of changes) changeMap[entry.handle.toLowerCase()] = entry;
-
-    const promoted = [];
-    for (const handle of handles) {
-      const entry = changeMap[handle.toLowerCase()];
-      if (!entry) continue;
-      const oldRank = entry.oldRating === 0 ? "Unrated" : getRankFromRating(entry.oldRating);
-      const newRank = getRankFromRating(entry.newRating);
-      if (getRankIndex(newRank) > getRankIndex(oldRank)) {
-        promoted.push({
-          handle,
-          oldRank,
-          newRank,
-          oldRating: entry.oldRating,
-          newRating: entry.newRating,
-          delta: entry.newRating - entry.oldRating,
-        });
-      }
+  const promoted = [];
+  for (const handle of handles) {
+    const entry = rc.map.get(handle.toLowerCase());
+    if (!entry) continue;
+    const oldRank = entry.oldRating === 0 ? "Unrated" : getRankFromRating(entry.oldRating);
+    const newRank = getRankFromRating(entry.newRating);
+    if (getRankIndex(newRank) > getRankIndex(oldRank)) {
+      promoted.push({
+        handle,
+        oldRank,
+        newRank,
+        oldRating: entry.oldRating,
+        newRating: entry.newRating,
+        delta: entry.newRating - entry.oldRating,
+      });
     }
-    return { ready: true, promoted };
-  } catch (e) {
-    // Codeforces returns an error (not just empty data) for a contest whose
-    // ratings haven't been processed yet — treat that the same as "not ready".
-    console.log(`Rating changes not available yet for contest ${contestId}: ${e.message}`);
-    return { ready: false, promoted: [] };
   }
+  return { ready: true, promoted };
 }
 
 // ─── Rating Poll → Auto Promotion/Rating Announcements ─────────────────────
@@ -2310,6 +2406,7 @@ async function startBot() {
             }
 
             const isLiveContest = result.phase === 'CODING';
+            await attachRatingInfo(result, contest.id, handles);
             const output = formatContestStandings(result.results, result.totalProblems, isLiveContest, contest);
 
             let promoText = "";
@@ -2407,6 +2504,7 @@ async function startBot() {
           }
 
           const isLiveContest = result.phase === 'CODING';
+          await attachRatingInfo(result, contestId, handles);
           const output = formatContestStandings(result.results, result.totalProblems, isLiveContest, contestInfo);
           await reply(`${output}\n\n🔗 https://codeforces.com/contest/${contestId}`);
         }
