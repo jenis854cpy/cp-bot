@@ -938,6 +938,123 @@ function getProblemLabels(count) {
   return labels.join(' ');
 }
 
+// ─── LIVE RATING PREDICTION (Carrot-style) ───────────────────────────────────
+// Uses Codeforces' published rating algorithm: expected rank (seed) from Elo
+// win-probabilities, geometric mean with actual rank, binary-search the
+// performance rating, then the two standard "sum ≈ 0" corrections.
+// All numbers are ESTIMATES and move with every submission / hack.
+const DEFAULT_RATING = 1400;                 // seed value for unrated newcomers
+const RATED_LIST_TTL = 60 * 60 * 1000;       // refresh the big rating list hourly
+const RATED_LIST_RETRY_MS = 3 * 60 * 1000;   // after a failure, wait before retrying
+const MIN_PREDICT_PARTICIPANTS = 50;         // tiny contests: skip prediction
+let ratedListCache = { map: null, fetchedAt: 0, failedAt: 0 };
+
+async function getRatedListMap() {
+  const now = Date.now();
+  if (ratedListCache.map && now - ratedListCache.fetchedAt < RATED_LIST_TTL) return ratedListCache.map;
+  if (now - ratedListCache.failedAt < RATED_LIST_RETRY_MS) return ratedListCache.map; // stale or null
+  try {
+    const res = await axios.get('https://codeforces.com/api/user.ratedList?activeOnly=true', {
+      timeout: 60000,
+      maxContentLength: 200 * 1024 * 1024,
+      maxBodyLength: 200 * 1024 * 1024,
+    });
+    if (res.data?.status !== 'OK' || !Array.isArray(res.data.result)) {
+      throw new Error(res.data?.comment || 'bad ratedList response');
+    }
+    const map = new Map();
+    for (const u of res.data.result) {
+      if (u && u.handle && typeof u.rating === 'number') map.set(u.handle.toLowerCase(), u.rating);
+    }
+    ratedListCache = { map, fetchedAt: now, failedAt: 0 };
+    console.log(`📈 Rated list loaded: ${map.size} users`);
+    return map;
+  } catch (e) {
+    console.warn(`⚠️ user.ratedList failed: ${e.message}`);
+    ratedListCache.failedAt = now;
+    return ratedListCache.map; // keep serving the old list if we have one
+  }
+}
+
+// parts: [{ rating, rank }]  (rank = tie-averaged place, 1-based).
+// Returns an array of integer rating deltas, same order as `parts`.
+function computeRatingDeltas(parts) {
+  const n = parts.length;
+  const MIN_R = -1000, MAX_R = 5000, B_MAX = 4999;
+  // pw[d + OFF] = 10^(d/400)
+  const OFF = 7000;
+  const pw = new Float64Array(2 * OFF + 1);
+  for (let d = -OFF; d <= OFF; d++) pw[d + OFF] = Math.pow(10, d / 400);
+
+  const clampR = (r) => Math.max(0, Math.min(B_MAX, Math.round(r)));
+  const cnt = new Float64Array(B_MAX + 1);
+  for (const p of parts) cnt[clampR(p.rating)]++;
+  const buckets = [];
+  for (let x = 0; x <= B_MAX; x++) if (cnt[x] > 0) buckets.push(x);
+
+  // S[R - MIN_R] = sum over all players j of 1 / (1 + 10^((R - r_j)/400))
+  const S = new Float64Array(MAX_R - MIN_R + 1);
+  for (let R = MIN_R; R <= MAX_R; R++) {
+    let acc = 0;
+    for (const x of buckets) acc += cnt[x] / (1 + pw[R - x + OFF]);
+    S[R - MIN_R] = acc;
+  }
+
+  const delta = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const ri = clampR(parts[i].rating);
+    const seedI = 1 + S[ri - MIN_R] - 0.5;               // expected rank (self excluded)
+    const m = Math.sqrt(parts[i].rank * seedI);
+    // f(R) = expected rank if player i had rating R (decreasing in R)
+    const f = (R) => 1 + S[R - MIN_R] - 1 / (1 + pw[R - ri + OFF]);
+    let lo = MIN_R, hi = MAX_R;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (f(mid) < m) hi = mid; else lo = mid;
+    }
+    delta[i] = (lo - ri) / 2;
+  }
+
+  // Correction 1: make the total change slightly negative (-1 each)
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += delta[i];
+  const inc1 = -sum / n - 1;
+  for (let i = 0; i < n; i++) delta[i] += inc1;
+
+  // Correction 2: top players should not lose too much
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => parts[b].rating - parts[a].rating);
+  const s = Math.min(n, Math.floor(4 * Math.round(Math.sqrt(n))));
+  let sumTop = 0;
+  for (let k = 0; k < s; k++) sumTop += delta[order[k]];
+  const inc2 = Math.min(Math.max(-sumTop / s, -10), 0);
+
+  return Array.from(delta, (d) => Math.round(d + inc2));
+}
+
+// allRows: [{ handle, rank }] for every official contestant (rank already tie-averaged).
+// Returns Map(lowercase handle -> { delta, oldRating, newRating }) for tracked handles only,
+// or null if the rating list isn't available (caller then just shows the rank).
+async function predictLiveRatings(allRows, trackedHandles) {
+  if (!allRows || allRows.length < MIN_PREDICT_PARTICIPANTS) return null;
+  const ratedMap = await getRatedListMap();
+  if (!ratedMap) return null;
+
+  const parts = allRows.map((r) => {
+    const known = ratedMap.has(r.handle.toLowerCase());
+    return { handle: r.handle, rank: r.rank, rating: known ? ratedMap.get(r.handle.toLowerCase()) : DEFAULT_RATING, known };
+  });
+  const deltas = computeRatingDeltas(parts);
+
+  const tracked = new Set(trackedHandles.map((h) => h.toLowerCase()));
+  const out = new Map();
+  parts.forEach((p, i) => {
+    const key = p.handle.toLowerCase();
+    if (!tracked.has(key) || !p.known) return; // unrated newcomers: no Δ shown
+    out.set(key, { delta: deltas[i], oldRating: p.rating, newRating: p.rating + deltas[i] });
+  });
+  return out;
+}
+
 // ─── HYBRID STANDINGS SYSTEM ──────────────────────────────────────────────────
 
 // Cache
@@ -1091,8 +1208,23 @@ async function tier1DirectAPI(contestId, handles) {
       matchedResults.push({ handle: h, rank: null, solved: 0, penalty: 0, totalProblems });
     });
 
+    // Live contests only: keep every official contestant (tie-averaged rank)
+    // so the rating predictor can see the whole field.
+    let allRows = null;
+    if (phase === 'CODING') {
+      const official = rows.filter(r => r.party?.participantType === 'CONTESTANT' && (r.rank ?? 0) > 0 && r.party.members?.[0]?.handle);
+      allRows = [];
+      for (let i = 0; i < official.length; ) {
+        let j = i;
+        while (j + 1 < official.length && official[j + 1].rank === official[i].rank) j++;
+        const avgRank = (i + 1 + j + 1) / 2;
+        for (let k = i; k <= j; k++) allRows.push({ handle: official[k].party.members[0].handle, rank: avgRank });
+        i = j + 1;
+      }
+    }
+
     console.log(`✅ Tier 1: matched ${matchedResults.length - missing.length}/${handles.length} tracked handles in standings`);
-    return { success: true, results: matchedResults, totalProblems, phase, contest, source: 'direct' };
+    return { success: true, results: matchedResults, totalProblems, phase, contest, source: 'direct', allRows };
   } catch (e) {
     console.warn(`⚠️ Tier 1 error: ${e.message}`);
     return { success: false, error: e.message };
@@ -1223,6 +1355,20 @@ async function getContestStandings(contestId, handles) {
 
   if (result.success) {
     console.log('✅ Tier 1 succeeded');
+    if (result.phase === 'CODING' && result.allRows) {
+      try {
+        const pred = await predictLiveRatings(result.allRows, validHandles);
+        if (pred) {
+          result.results.forEach(r => {
+            const p = pred.get(r.handle.toLowerCase());
+            if (p) { r.predDelta = p.delta; r.predNew = p.newRating; }
+          });
+        }
+      } catch (e) {
+        console.warn(`⚠️ Rating prediction failed: ${e.message}`);
+      }
+    }
+    delete result.allRows; // don't keep the full field in the cache
     result.results.sort(compareContestEntries);
     setCache(cacheKey, result, result.phase);
     return result;
@@ -1313,10 +1459,21 @@ function formatContestStandings(results, totalProblems, isLive, contestInfo) {
     const medals = ['🥇', '🥈', '🥉'];
     active.forEach((r, i) => {
       const medal = i < 3 ? medals[i] : '';
-      const rankSuffix = isLive ? '' : ` | Rank ${r.rank != null ? `#${r.rank}` : 'N/A'}`;
-      text += `${medal} ${ordinal(i + 1)} *${r.handle}* (${r.solved}/${totalProblems} Q)${rankSuffix}\n`;
+      let rankSuffix;
+      if (isLive) {
+        rankSuffix = '';
+        if (r.rank != null && r.rank > 0) rankSuffix += ` [${r.rank}]`;
+        if (r.predDelta != null) rankSuffix += ` {${r.predDelta >= 0 ? '+' : ''}${r.predDelta}}`;
+      } else {
+        rankSuffix = ` | Rank ${r.rank != null ? `#${r.rank}` : 'N/A'}`;
+      }
+      const qLabel = isLive ? '' : ' Q';
+      text += `${medal} ${ordinal(i + 1)} *${r.handle}* (${r.solved}/${totalProblems}${qLabel})${rankSuffix}\n`;
     });
     text += '\n';
+    if (isLive && active.some(r => r.predDelta != null)) {
+      text += `_[ ] = rank  ·  { } = predicted rating change (rough estimate)_\n`;
+    }
   }
 
   return text.trim();
